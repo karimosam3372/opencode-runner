@@ -1,0 +1,166 @@
+name: opencode
+
+on:
+  repository_dispatch:
+    types: [opencode]
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Target repository as owner/name"
+        required: true
+      model:
+        description: "Model id (deepseek-chat or deepseek-reasoner)"
+        required: false
+        default: deepseek-chat
+      instruction:
+        description: "Instruction for OpenCode"
+        required: true
+      number:
+        description: "Number used in the branch name"
+        required: false
+        default: manual
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
+      MODEL: ${{ github.event.client_payload.model || inputs.model || 'deepseek-chat' }}
+      INSTRUCTION: ${{ github.event.client_payload.instruction || inputs.instruction }}
+      RUN_NO: ${{ github.event.client_payload.number || inputs.number || github.run_id }}
+      CHAT_ID: ${{ github.event.client_payload.chat_id || vars.TELEGRAM_CHAT_ID }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      REPO_TOKEN: ${{ secrets.REPO_TOKEN }}
+    steps:
+      - name: Prepare notifier
+        run: |
+          cat > "$RUNNER_TEMP/notify.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          text="$1"
+          max=3900
+          if [ "${#text}" -gt "$max" ]; then
+            text="${text:0:$((max-200))}"$'\n...\n'"Actions: ${RUN_URL}"
+          fi
+          curl -sS -o /dev/null -w 'telegram:%{http_code}\n' -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=${text}" \
+            --data-urlencode "disable_web_page_preview=true" || true
+          SH
+          chmod +x "$RUNNER_TEMP/notify.sh"
+          if [ -z "${CHAT_ID:-}" ]; then echo "CHAT_ID is empty - no message will be posted"; fi
+
+      - name: Preflight
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${TARGET_REPO:-}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode: repo invalid -> %s (expected owner/name)\n\nActions: %s' "${TARGET_REPO:-}" "$RUN_URL")"
+            exit 1
+          fi
+          if [ -z "${INSTRUCTION:-}" ]; then
+            "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode: instruction is empty\n\nActions: %s' "$RUN_URL")"
+            exit 1
+          fi
+          case "${MODEL}" in
+            deepseek-chat|deepseek-reasoner) ;;
+            *) "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode: model %s is not one of deepseek-chat, deepseek-reasoner\n\nActions: %s' "${MODEL}" "$RUN_URL")"; exit 1 ;;
+          esac
+          echo "repo=${TARGET_REPO} model=${MODEL} number=${RUN_NO}"
+
+      - name: Checkout target repository
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${REPO_TOKEN}@github.com/${TARGET_REPO}.git" work
+          cd work
+          git config user.name "opencode-bot"
+          git config user.email "opencode-bot@users.noreply.github.com"
+          BASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          echo "BASE_BRANCH=${BASE_BRANCH}" >> "$GITHUB_ENV"
+          git checkout -B "opencode/run-${RUN_NO}"
+          echo "base=${BASE_BRANCH} branch=opencode/run-${RUN_NO}"
+
+      - name: Install OpenCode
+        run: |
+          set -euo pipefail
+          npm install --global @opencode/cli@latest
+          opencode --version
+
+      - name: Write hardened opencode.json
+        working-directory: work
+        run: |
+          set -euo pipefail
+          cat > opencode.json <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "deepseek/deepseek-chat",
+            "providers": {
+              "deepseek": {
+                "name": "DeepSeek (Render)",
+                "env": ["DEEPSEEK_API_KEY"],
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                  "baseURL": "https://deepseek-api-7dre.onrender.com/v1"
+                },
+                "models": {
+                  "deepseek-chat": { "name": "deepseek-chat" },
+                  "deepseek-reasoner": { "name": "deepseek-reasoner" }
+                }
+              }
+            },
+            "permissions": [
+              { "action": "shell", "resource": "*", "effect": "allow" },
+              { "action": "edit", "resource": "*", "effect": "allow" },
+              { "action": "shell", "resource": "git push *", "effect": "deny" },
+              { "action": "shell", "resource": "git push", "effect": "deny" },
+              { "action": "shell", "resource": "*git push*", "effect": "deny" },
+              { "action": "shell", "resource": "*git remote set-url*", "effect": "deny" },
+              { "action": "shell", "resource": "gh *", "effect": "deny" },
+              { "action": "shell", "resource": "gh", "effect": "deny" },
+              { "action": "shell", "resource": "* gh *", "effect": "deny" }
+            ]
+          }
+          JSON
+          python3 -c "import json;json.load(open('opencode.json'));print('opencode.json ok')"
+
+      - name: Run OpenCode
+        id: agent
+        working-directory: work
+        continue-on-error: true
+        run: |
+          set +e
+          opencode run --standalone --auto --model "deepseek/${MODEL}" "${INSTRUCTION}" 2>&1 | tee "$RUNNER_TEMP/opencode.log"
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Commit, push and report
+        run: |
+          set -uo pipefail
+          cd work
+          code="${{ steps.agent.outputs.exit_code }}"
+          branch="opencode/run-${RUN_NO}"
+          compare="https://github.com/${TARGET_REPO}/compare/${BASE_BRANCH}...${branch}?expand=1"
+          if [ "${code:-1}" != "0" ]; then
+            tail_out="$(tail -n 30 "$RUNNER_TEMP/opencode.log" 2>/dev/null || echo '(no log)')"
+            "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode failed on %s (model %s)\nexit code: %s\nlast 30 log lines:\n%s\n\nActions: %s' "${TARGET_REPO}" "${MODEL}" "${code}" "${tail_out}" "$RUN_URL")"
+            exit 1
+          fi
+          pushed="no changes"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -q -m "opencode: ${INSTRUCTION:0:120}" -m "run ${RUN_NO} via karimosam3372/opencode-runner"
+            if git push -q origin "$branch"; then
+              pushed="pushed"
+            else
+              pushed="push FAILED"
+            fi
+          fi
+          stat="$(git diff --stat "origin/${BASE_BRANCH}...HEAD" | tail -n 40)"
+          [ -z "$stat" ] && stat="(no file changes)"
+          "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode done on %s (model %s)\nbranch: %s [%s]\ncompare: %s\ndiff --stat:\n%s\n\nActions: %s' "${TARGET_REPO}" "${MODEL}" "${branch}" "${pushed}" "${compare}" "${stat}" "$RUN_URL")"
