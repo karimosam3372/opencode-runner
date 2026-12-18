@@ -36,6 +36,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       REPO_TOKEN: ${{ secrets.REPO_TOKEN }}
     steps:
       - name: Prepare notifier
@@ -68,10 +69,15 @@ jobs:
             "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode: instruction is empty\n\nActions: %s' "$RUN_URL")"
             exit 1
           fi
+          if ! printf '%s' "${MODEL}" | grep -Eq '^(deepseek-(chat|reasoner)|gemini-[a-z0-9.-]+)$'; then
+            "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode: unknown model %s (allowed: deepseek-chat, deepseek-reasoner, gemini-*)\n\nActions: %s' "${MODEL}" "$RUN_URL")"
+            exit 1
+          fi
           case "${MODEL}" in
-            deepseek-chat|deepseek-reasoner) ;;
-            *) "$RUNNER_TEMP/notify.sh" "$(printf 'OpenCode: model %s is not one of deepseek-chat, deepseek-reasoner\n\nActions: %s' "${MODEL}" "$RUN_URL")"; exit 1 ;;
+            deepseek-*) FULL_MODEL="deepseek/${MODEL}" ;;
+            *) FULL_MODEL="gemini/${MODEL}" ;;
           esac
+          echo "FULL_MODEL=${FULL_MODEL}" >> "$GITHUB_ENV"
           echo "repo=${TARGET_REPO} model=${MODEL} number=${RUN_NO}"
 
       - name: Checkout target repository
@@ -92,15 +98,28 @@ jobs:
           npm install --global @opencode/cli@latest
           opencode --version
 
-      - name: Write hardened opencode.json
-        working-directory: work
+      - name: Write hardened opencode config (global, never inside the target repo)
         run: |
           set -euo pipefail
-          cat > opencode.json <<'JSON'
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
             "model": "deepseek/deepseek-chat",
             "providers": {
+              "gemini": {
+                "name": "Gemini",
+                "env": ["GEMINI_API_KEY"],
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                  "baseURL": "https://generativelanguage.googleapis.com/v1beta/openai"
+                },
+                "models": {
+                  "gemini-3.1-flash-lite": { "name": "gemini-3.1-flash-lite" },
+                  "gemini-3-flash-preview": { "name": "gemini-3-flash-preview" },
+                  "gemini-2.5-flash": { "name": "gemini-2.5-flash" }
+                }
+              },
               "deepseek": {
                 "name": "DeepSeek (Render)",
                 "env": ["DEEPSEEK_API_KEY"],
@@ -127,7 +146,8 @@ jobs:
             ]
           }
           JSON
-          python3 -c "import json;json.load(open('opencode.json'));print('opencode.json ok')"
+          python3 -c "import json;json.load(open('$HOME/.config/opencode/opencode.json'));print('opencode.json ok')"
+          if [ -e work/opencode.json ]; then echo "target repo already ships opencode.json - its rules apply, our deny rules are appended after it"; fi
 
       - name: Run OpenCode
         id: agent
@@ -135,7 +155,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          opencode run --standalone --auto --model "deepseek/${MODEL}" "${INSTRUCTION}" 2>&1 | tee "$RUNNER_TEMP/opencode.log"
+          opencode run --standalone --auto --model "${FULL_MODEL}" "${INSTRUCTION}" 2>&1 | tee "$RUNNER_TEMP/opencode.log"
           echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
           exit 0
 
